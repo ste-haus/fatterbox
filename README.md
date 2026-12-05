@@ -177,7 +177,7 @@ Everything is an environment variable prefixed with `FATTERBOX_`. Each also has 
 
 ### Sharing a GPU
 
-Every generation logs its peak GPU memory at INFO: what PyTorch allocated and reserved during that chunk, and how much of the whole device was in use once its cached blocks were released. The peaks are absolute levels, so they include the weights and every CUDA graph captured so far. Size `FATTERBOX_VRAM_LIMIT_MIB` from those lines rather than guessing, and leave headroom above the largest reserved peak.
+Every generation logs its peak GPU memory at INFO: what PyTorch allocated and reserved during that chunk, how far the reserved peak rose above what the process holds at rest, and, once its cached blocks were released, what this process still reserves and how much of the whole device is in use. The device figure is taken at rest, not at the peak: the device's own peak is roughly that figure plus the swing. The peaks are absolute levels, so they include the weights and every CUDA graph captured so far. Size `FATTERBOX_VRAM_LIMIT_MIB` from those lines rather than guessing, and leave headroom above the largest reserved peak.
 
 Read the peaks only after a maximum-length request has run. The generation backend captures one CUDA graph per sequence-length bucket, the first time a request reaches that bucket, and each capture keeps a private memory pool for the life of the process. Short prompts never reach the larger buckets, so peaks taken from them undersize the cap. A request that needs a bucket the cap has no room for fails each time it is tried, with the error described below. A cap below what loading and warmup need fails at startup, so the container exits and restarts instead of serving.
 
