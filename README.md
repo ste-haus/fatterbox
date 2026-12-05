@@ -256,7 +256,22 @@ Any voice serves any exaggeration, `.pt` or `.wav`. Wyoming has no per-request e
 
 ### `GET /v1/info`
 
-Sample rate, plus every voice with its backing file path.
+Sample rate, every voice with its backing file path, and synthesis failures since the process started:
+
+```json
+"synthesis": {
+  "started_at": "2026-12-05T20:40:00+00:00",
+  "failures": 1,
+  "last_failure": {
+    "at": "2026-12-05T21:02:13+00:00",
+    "protocol": "wyoming",
+    "error_type": "OutOfMemoryError",
+    "error": "CUDA out of memory. Tried to allocate 2.00 MiB. ..."
+  }
+}
+```
+
+A failure is a synthesis that raised, on either server: the Wyoming client got an `Error`, or the HTTP stream was cut off. A client hanging up is not counted. The counters reset on restart, which `started_at` shows, so a poller should alert on an increase rather than on a non-zero value.
 
 ### `POST /v1/voices/reload`
 
