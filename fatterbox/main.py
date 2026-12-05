@@ -14,7 +14,7 @@ from wyoming.server import AsyncServer
 
 from .openapi import create_api
 from .handler import ChatterboxEventHandler
-from .model import load_model
+from .model import apply_vram_limit, load_model
 from .voices import VoiceRegistry, precondition_voices, load_voices, create_wyoming_info
 from .utils import get_env_str, get_env_float, get_env_int, get_env_bool
 
@@ -100,6 +100,9 @@ async def main():
                        default=get_env_str("FATTERBOX_BACKEND", "cudagraphs-manual"),
                        choices=["cudagraphs-manual", "cudagraphs", "eager", "inductor"],
                        help="Generation backend (cudagraphs-manual is fastest) (default: cudagraphs-manual, env: FATTERBOX_BACKEND)")
+    parser.add_argument("--vram-limit-mib", type=int,
+                       default=get_env_int("FATTERBOX_VRAM_LIMIT_MIB", 0),
+                       help="Cap PyTorch's GPU allocator at this many MiB; 0 means no cap (default: 0, env: FATTERBOX_VRAM_LIMIT_MIB)")
     
     # TTS Generation Parameters
     parser.add_argument("--exaggeration", type=float, 
@@ -159,6 +162,10 @@ async def main():
     _LOGGER.info(f"  top_p: {args.top_p}")
     _LOGGER.info(f"  min_p: {args.min_p}")
     
+    # The cap has to be in place before the model allocates anything
+    if args.vram_limit_mib > 0 and args.device == "cuda":
+        apply_vram_limit(args.vram_limit_mib)
+
     # Load model
     model = load_model(args.model_dir, args.device, args.dtype)
     

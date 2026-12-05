@@ -173,6 +173,17 @@ Everything is an environment variable prefixed with `FATTERBOX_`. Each also has 
 | `FATTERBOX_DEVICE` | `cuda` | `cuda` or `cpu` |
 | `FATTERBOX_DTYPE` | `float32` | `float32`, `fp16`, `bf16` — **`bf16` recommended** |
 | `FATTERBOX_BACKEND` | `cudagraphs-manual` | Generation backend; the default is fastest |
+| `FATTERBOX_VRAM_LIMIT_MIB` | `0` | Cap PyTorch's GPU allocator at this many MiB; `0` means no cap |
+
+### Sharing a GPU
+
+Every generation logs its peak GPU memory at INFO: what PyTorch allocated and reserved during that chunk, and how much of the whole device was in use once its cached blocks were released. The peaks are absolute levels, so they include the weights and every CUDA graph captured so far. Size `FATTERBOX_VRAM_LIMIT_MIB` from those lines rather than guessing, and leave headroom above the largest reserved peak.
+
+Read the peaks only after a maximum-length request has run. The generation backend captures one CUDA graph per sequence-length bucket, the first time a request reaches that bucket, and each capture keeps a private memory pool for the life of the process. Short prompts never reach the larger buckets, so peaks taken from them undersize the cap. A request that needs a bucket the cap has no room for fails each time it is tried, with the error described below. A cap below what loading and warmup need fails at startup, so the container exits and restarts instead of serving.
+
+The cap applies to PyTorch's caching allocator, which owns the model's tensors, the CUDA graph pools, and the cuBLAS and cuDNN workspaces. The CUDA context, library handles and loaded kernel images are outside it. Kernels load lazily, so that outside share grows when a new graph is captured, and `nvidia-smi` shows the process a few hundred MiB above the cap by an amount that is not fixed. An allocation past the cap fails in fatterbox instead of taking memory another process on the same GPU is using.
+
+When a Wyoming synthesis fails, out of memory or otherwise, fatterbox sends a Wyoming `Error` event and no audio. Home Assistant turns that into a failed TTS request, so an engine-level fallback (Chime TTS's fallback platform, for example) can take over. Audio already streamed for earlier sentences is not retracted: a failure after the first chunk still ends in `Error`, and the client decides what to do with the partial clip.
 
 ### Generation
 
