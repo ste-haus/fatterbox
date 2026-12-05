@@ -14,7 +14,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.cors import CORSMiddleware
 
-from .model import MODEL_LOCK, gpu_memory_report
+from .model import MODEL_LOCK, gpu_memory_report, release_cuda_memory
 from .utils import split_text
 from .voices import reload_voices
 
@@ -191,10 +191,6 @@ def create_api(model, voices, voices_dir: Path, precondition: bool = False) -> F
             except Exception as e:
                 _LOGGER.error(f"Error during streaming synthesis: {e}", exc_info=True)
                 raise
-            finally:
-                # Clean up CUDA cache
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
         
         return StreamingResponse(
             generate_chunks(),
@@ -212,54 +208,56 @@ def _generate_audio_sync(model, text: str, voice_path: str = None, exaggeration:
                          label: str = "HTTP generation") -> torch.Tensor:
     """Generate audio synchronously (same logic as Wyoming handler)."""
     with MODEL_LOCK, torch.no_grad(), gpu_memory_report(label):
-        backend = getattr(model, '_wyoming_backend', 'cudagraphs-manual')
-        gen_params = getattr(model, '_wyoming_gen_params', {})
+        try:
+            return _generate_locked(model, text, voice_path, exaggeration)
+        finally:
+            release_cuda_memory()
 
-        t3_params = {
-            "benchmark_t3": True,
-            "generate_token_backend": backend,
-            "skip_when_1": True,
-        }
 
-        if gen_params.get("seed"):
-            t3_params["seed"] = gen_params["seed"]
+def _generate_locked(model, text: str, voice_path: str = None, exaggeration: float = None) -> torch.Tensor:
+    """Run one generation; the caller holds MODEL_LOCK."""
+    backend = getattr(model, '_wyoming_backend', 'cudagraphs-manual')
+    gen_params = getattr(model, '_wyoming_gen_params', {})
 
-        if exaggeration is None:
-            exaggeration = gen_params.get("exaggeration", 0.5)
+    t3_params = {
+        "benchmark_t3": True,
+        "generate_token_backend": backend,
+        "skip_when_1": True,
+    }
 
-        if voice_path and voice_path.endswith(".pt"):
-            device = next(model.t3.parameters()).device
-            model.conds = Conditionals.load(voice_path, map_location=device)
-            _LOGGER.debug(f"Using conditioned voice at exaggeration {exaggeration}")
-            wav = model.generate(
-                text,
-                exaggeration=exaggeration,
-                cfg_weight=gen_params.get("cfg_weight", 0.5),
-                t3_params=t3_params,
-            )
-        elif voice_path:
-            wav = model.generate(
-                text,
-                audio_prompt_path=voice_path,
-                exaggeration=exaggeration,
-                cfg_weight=gen_params.get("cfg_weight", 0.5),
-                t3_params=t3_params,
-            )
-        else:
-            wav = model.generate(
-                text,
-                exaggeration=exaggeration,
-                cfg_weight=gen_params.get("cfg_weight", 0.5),
-                t3_params=t3_params,
-            )
+    if gen_params.get("seed"):
+        t3_params["seed"] = gen_params["seed"]
 
-        result = wav.squeeze().cpu()
+    if exaggeration is None:
+        exaggeration = gen_params.get("exaggeration", 0.5)
 
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
+    if voice_path and voice_path.endswith(".pt"):
+        device = next(model.t3.parameters()).device
+        model.conds = Conditionals.load(voice_path, map_location=device)
+        _LOGGER.debug(f"Using conditioned voice at exaggeration {exaggeration}")
+        wav = model.generate(
+            text,
+            exaggeration=exaggeration,
+            cfg_weight=gen_params.get("cfg_weight", 0.5),
+            t3_params=t3_params,
+        )
+    elif voice_path:
+        wav = model.generate(
+            text,
+            audio_prompt_path=voice_path,
+            exaggeration=exaggeration,
+            cfg_weight=gen_params.get("cfg_weight", 0.5),
+            t3_params=t3_params,
+        )
+    else:
+        wav = model.generate(
+            text,
+            exaggeration=exaggeration,
+            cfg_weight=gen_params.get("cfg_weight", 0.5),
+            t3_params=t3_params,
+        )
 
-    return result
+    return wav.squeeze().cpu()
 
 
 def _create_wav_header(sample_rate: int, channels: int = 1, sample_width: int = 2) -> bytes:

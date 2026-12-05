@@ -139,10 +139,12 @@ FULL_DEVICE = 1.0
 def apply_vram_limit(limit_mib: int) -> None:
     """Cap PyTorch's caching allocator at limit_mib on the current CUDA device.
 
-    The cap covers tensors and the CUDA graph pools, which the caching
-    allocator owns. The CUDA context and library workspaces sit outside it, so
-    the process's footprint in nvidia-smi runs a few hundred MiB above the cap.
-    An allocation past the cap raises torch.OutOfMemoryError in this process
+    The cap covers everything the caching allocator owns: tensors, the CUDA
+    graph pools, and the cuBLAS and cuDNN workspaces. The CUDA context, library
+    handles and loaded kernel images sit outside it, and with lazy module
+    loading that outside share grows as kernels first run, so nvidia-smi shows
+    the process a few hundred MiB above the cap and the gap is not fixed. An
+    allocation past the cap raises torch.OutOfMemoryError in this process
     rather than taking memory other tenants of a shared GPU are using.
     """
     total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
@@ -170,10 +172,32 @@ def gpu_memory_report(label: str):
     try:
         yield
     finally:
-        peak_allocated = torch.cuda.max_memory_allocated() // MIB
-        peak_reserved = torch.cuda.max_memory_reserved() // MIB
-        free, total = torch.cuda.mem_get_info()
-        _LOGGER.info(
-            f"{label} GPU peak: {peak_allocated} MiB allocated, "
-            f"{peak_reserved} MiB reserved; device {(total - free) // MIB}/{total // MIB} MiB in use"
-        )
+        # After a sticky CUDA error these calls fail too, and raising here
+        # would replace the generation's own exception
+        try:
+            peak_allocated = torch.cuda.max_memory_allocated() // MIB
+            peak_reserved = torch.cuda.max_memory_reserved() // MIB
+            free, total = torch.cuda.mem_get_info()
+            _LOGGER.info(
+                f"{label} GPU peak: {peak_allocated} MiB allocated, "
+                f"{peak_reserved} MiB reserved; device {(total - free) // MIB}/{total // MIB} MiB in use"
+            )
+        except Exception as e:
+            _LOGGER.warning(f"{label} GPU memory report unavailable: {e}")
+
+
+def release_cuda_memory() -> None:
+    """Wait for queued GPU work and return cached blocks to the device.
+
+    Must be called with MODEL_LOCK held: synchronizing or emptying the cache
+    from one thread while another is capturing a CUDA graph invalidates the
+    capture. Never raises, so it is safe in a finally block.
+    """
+    if not torch.cuda.is_available():
+        return
+
+    try:
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+    except Exception as e:
+        _LOGGER.warning(f"Could not release CUDA memory: {e}")

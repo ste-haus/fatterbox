@@ -177,9 +177,11 @@ Everything is an environment variable prefixed with `FATTERBOX_`. Each also has 
 
 ### Sharing a GPU
 
-Every generation logs its peak GPU memory at INFO: what PyTorch allocated and reserved during that chunk, and how much of the whole device was in use when it finished. Size `FATTERBOX_VRAM_LIMIT_MIB` from those lines rather than guessing, and leave headroom above the largest reserved peak. A cap below it makes every request fail.
+Every generation logs its peak GPU memory at INFO: what PyTorch allocated and reserved during that chunk, and how much of the whole device was in use once its cached blocks were released. The peaks are absolute levels, so they include the weights and every CUDA graph captured so far. Size `FATTERBOX_VRAM_LIMIT_MIB` from those lines rather than guessing, and leave headroom above the largest reserved peak.
 
-The cap applies to PyTorch's caching allocator, which owns the model's tensors and the CUDA graph pools. The CUDA context and library workspaces are outside it, so the process shows a few hundred MiB more than the cap in `nvidia-smi`. An allocation past the cap fails in fatterbox instead of taking memory another process on the same GPU is using.
+Read the peaks only after a maximum-length request has run. The generation backend captures one CUDA graph per sequence-length bucket, the first time a request reaches that bucket, and each capture keeps a private memory pool for the life of the process. Short prompts never reach the larger buckets, so peaks taken from them undersize the cap. A request that needs a bucket the cap has no room for fails each time it is tried, with the error described below. A cap below what loading and warmup need fails at startup, so the container exits and restarts instead of serving.
+
+The cap applies to PyTorch's caching allocator, which owns the model's tensors, the CUDA graph pools, and the cuBLAS and cuDNN workspaces. The CUDA context, library handles and loaded kernel images are outside it. Kernels load lazily, so that outside share grows when a new graph is captured, and `nvidia-smi` shows the process a few hundred MiB above the cap by an amount that is not fixed. An allocation past the cap fails in fatterbox instead of taking memory another process on the same GPU is using.
 
 When a Wyoming synthesis fails, out of memory or otherwise, fatterbox sends a Wyoming `Error` event and no audio. Home Assistant turns that into a failed TTS request, so an engine-level fallback (Chime TTS's fallback platform, for example) can take over. Audio already streamed for earlier sentences is not retracted: a failure after the first chunk still ends in `Error`, and the client decides what to do with the partial clip.
 

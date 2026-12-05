@@ -12,7 +12,7 @@ from wyoming.server import AsyncEventHandler
 from wyoming.tts import (Synthesize, SynthesizeChunk, SynthesizeStart,
                          SynthesizeStop, SynthesizeStopped)
 
-from .model import MODEL_LOCK, gpu_memory_report
+from .model import MODEL_LOCK, gpu_memory_report, release_cuda_memory
 from .utils import Colors, split_text
 
 _LOGGER = logging.getLogger(__name__)
@@ -118,7 +118,6 @@ class ChatterboxEventHandler(AsyncEventHandler):
                 # Check if connection is still alive before expensive generation
                 if self.writer.is_closing():
                     _LOGGER.info(f"[Client {self.client_id}] Connection closed, aborting synthesis at chunk {i+1}/{len(chunks)}")
-                    self._release_cuda_cache()
                     return False
 
                 # Time this chunk's synthesis
@@ -138,7 +137,6 @@ class ChatterboxEventHandler(AsyncEventHandler):
                 # Check again after generation in case client disconnected during generation
                 if self.writer.is_closing():
                     _LOGGER.info(f"[Client {self.client_id}] Connection closed during generation of chunk {i+1}/{len(chunks)}")
-                    self._release_cuda_cache()
                     return False
 
                 if not audio_started:
@@ -177,15 +175,12 @@ class ChatterboxEventHandler(AsyncEventHandler):
 
         except ConnectionResetError:
             _LOGGER.info(f"[Client {self.client_id}] Client disconnected during synthesis (normal - user likely interrupted)")
-            self._release_cuda_cache()
             return False
         except BrokenPipeError:
             _LOGGER.info(f"[Client {self.client_id}] Connection broken during synthesis (normal - client closed connection)")
-            self._release_cuda_cache()
             return False
         except Exception as e:
             _LOGGER.error(f"[Client {self.client_id}] Unexpected error during synthesis: {e}", exc_info=True)
-            self._release_cuda_cache()
             try:
                 if not self.writer.is_closing():
                     await self.write_event(Error(text=f"Synthesis failed: {e}", code=type(e).__name__).event())
@@ -202,11 +197,6 @@ class ChatterboxEventHandler(AsyncEventHandler):
             ).event()
         )
 
-    @staticmethod
-    def _release_cuda_cache():
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
     def _generate_audio(self, text: str, voice_path: str = None, label: str = "Generation") -> torch.Tensor:
         """Generate audio using Chatterbox (synchronous)."""
         if not voice_path:
@@ -214,48 +204,49 @@ class ChatterboxEventHandler(AsyncEventHandler):
             voice_path = default_voice.path if default_voice else None
 
         with MODEL_LOCK, torch.no_grad(), gpu_memory_report(label):
-            backend = getattr(self.model, '_wyoming_backend', 'cudagraphs-manual')
-            gen_params = getattr(self.model, '_wyoming_gen_params', {})
+            try:
+                return self._generate_locked(text, voice_path)
+            finally:
+                release_cuda_memory()
 
-            t3_params = {
-                "benchmark_t3": True,
-                "generate_token_backend": backend,
-                "skip_when_1": True,
-            }
+    def _generate_locked(self, text: str, voice_path: str = None) -> torch.Tensor:
+        """Run one generation; the caller holds MODEL_LOCK."""
+        backend = getattr(self.model, '_wyoming_backend', 'cudagraphs-manual')
+        gen_params = getattr(self.model, '_wyoming_gen_params', {})
 
-            if gen_params.get("seed"):
-                t3_params["seed"] = gen_params["seed"]
+        t3_params = {
+            "benchmark_t3": True,
+            "generate_token_backend": backend,
+            "skip_when_1": True,
+        }
 
-            if voice_path and voice_path.endswith(".pt"):
-                device = next(self.model.t3.parameters()).device
-                self.model.conds = Conditionals.load(voice_path, map_location=device)
-                _LOGGER.debug("Using conditioned voice")
-                wav = self.model.generate(
-                    text,
-                    exaggeration=gen_params.get("exaggeration", 0.5),
-                    cfg_weight=gen_params.get("cfg_weight", 0.5),
-                    t3_params=t3_params,
-                )
-            elif voice_path:
-                wav = self.model.generate(
-                    text,
-                    audio_prompt_path=voice_path,
-                    exaggeration=gen_params.get("exaggeration", 0.5),
-                    cfg_weight=gen_params.get("cfg_weight", 0.5),
-                    t3_params=t3_params,
-                )
-            else:
-                wav = self.model.generate(
-                    text,
-                    exaggeration=gen_params.get("exaggeration", 0.5),
-                    cfg_weight=gen_params.get("cfg_weight", 0.5),
-                    t3_params=t3_params,
-                )
+        if gen_params.get("seed"):
+            t3_params["seed"] = gen_params["seed"]
 
-            result = wav.squeeze().cpu()
+        if voice_path and voice_path.endswith(".pt"):
+            device = next(self.model.t3.parameters()).device
+            self.model.conds = Conditionals.load(voice_path, map_location=device)
+            _LOGGER.debug("Using conditioned voice")
+            wav = self.model.generate(
+                text,
+                exaggeration=gen_params.get("exaggeration", 0.5),
+                cfg_weight=gen_params.get("cfg_weight", 0.5),
+                t3_params=t3_params,
+            )
+        elif voice_path:
+            wav = self.model.generate(
+                text,
+                audio_prompt_path=voice_path,
+                exaggeration=gen_params.get("exaggeration", 0.5),
+                cfg_weight=gen_params.get("cfg_weight", 0.5),
+                t3_params=t3_params,
+            )
+        else:
+            wav = self.model.generate(
+                text,
+                exaggeration=gen_params.get("exaggeration", 0.5),
+                cfg_weight=gen_params.get("cfg_weight", 0.5),
+                t3_params=t3_params,
+            )
 
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-            torch.cuda.empty_cache()
-
-        return result
+        return wav.squeeze().cpu()
