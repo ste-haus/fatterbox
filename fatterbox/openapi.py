@@ -14,7 +14,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.cors import CORSMiddleware
 
-from .model import MODEL_LOCK
+from .model import MODEL_LOCK, gpu_memory_report
 from .utils import split_text
 from .voices import reload_voices
 
@@ -168,7 +168,8 @@ def create_api(model, voices, voices_dir: Path, precondition: bool = False) -> F
                         model,
                         chunk,
                         voice_path,
-                        exaggeration
+                        exaggeration,
+                        f"HTTP chunk {i+1}/{len(chunks)}",
                     )
                     
                     chunk_time = time.time() - chunk_start
@@ -207,9 +208,10 @@ def create_api(model, voices, voices_dir: Path, precondition: bool = False) -> F
     return app
 
 
-def _generate_audio_sync(model, text: str, voice_path: str = None, exaggeration: float = None) -> torch.Tensor:
+def _generate_audio_sync(model, text: str, voice_path: str = None, exaggeration: float = None,
+                         label: str = "HTTP generation") -> torch.Tensor:
     """Generate audio synchronously (same logic as Wyoming handler)."""
-    with MODEL_LOCK, torch.no_grad():
+    with MODEL_LOCK, torch.no_grad(), gpu_memory_report(label):
         backend = getattr(model, '_wyoming_backend', 'cudagraphs-manual')
         gen_params = getattr(model, '_wyoming_gen_params', {})
 

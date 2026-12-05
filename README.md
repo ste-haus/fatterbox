@@ -173,6 +173,15 @@ Everything is an environment variable prefixed with `FATTERBOX_`. Each also has 
 | `FATTERBOX_DEVICE` | `cuda` | `cuda` or `cpu` |
 | `FATTERBOX_DTYPE` | `float32` | `float32`, `fp16`, `bf16` — **`bf16` recommended** |
 | `FATTERBOX_BACKEND` | `cudagraphs-manual` | Generation backend; the default is fastest |
+| `FATTERBOX_VRAM_LIMIT_MIB` | `0` | Cap PyTorch's GPU allocator at this many MiB; `0` means no cap |
+
+### Sharing a GPU
+
+Every generation logs its peak GPU memory at INFO: what PyTorch allocated and reserved during that chunk, and how much of the whole device was in use when it finished. Size `FATTERBOX_VRAM_LIMIT_MIB` from those lines rather than guessing, and leave headroom above the largest reserved peak. A cap below it makes every request fail.
+
+The cap applies to PyTorch's caching allocator, which owns the model's tensors and the CUDA graph pools. The CUDA context and library workspaces are outside it, so the process shows a few hundred MiB more than the cap in `nvidia-smi`. An allocation past the cap fails in fatterbox instead of taking memory another process on the same GPU is using.
+
+When a Wyoming synthesis fails, out of memory or otherwise, fatterbox sends a Wyoming `Error` event and no audio. Home Assistant turns that into a failed TTS request, so an engine-level fallback (Chime TTS's fallback platform, for example) can take over. Audio already streamed for earlier sentences is not retracted: a failure after the first chunk still ends in `Error`, and the client decides what to do with the partial clip.
 
 ### Generation
 

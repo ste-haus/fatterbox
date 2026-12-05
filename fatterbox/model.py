@@ -2,6 +2,7 @@
 import logging
 import os
 import threading
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 
@@ -129,6 +130,50 @@ def _warmup_model(model):
 
 # Serialises every mutation of model.conds. Both conditioning and generation
 # assign it, and on-demand conditioning runs while requests are in flight.
-# Reentrant because the Wyoming handler re-enters generation to fall back to a
-# default voice while already holding the lock.
 MODEL_LOCK = threading.RLock()
+
+MIB = 1024 * 1024
+FULL_DEVICE = 1.0
+
+
+def apply_vram_limit(limit_mib: int) -> None:
+    """Cap PyTorch's caching allocator at limit_mib on the current CUDA device.
+
+    The cap covers tensors and the CUDA graph pools, which the caching
+    allocator owns. The CUDA context and library workspaces sit outside it, so
+    the process's footprint in nvidia-smi runs a few hundred MiB above the cap.
+    An allocation past the cap raises torch.OutOfMemoryError in this process
+    rather than taking memory other tenants of a shared GPU are using.
+    """
+    total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+    fraction = min(limit_mib * MIB / total, FULL_DEVICE)
+    torch.cuda.set_per_process_memory_fraction(fraction)
+    _LOGGER.info(
+        f"VRAM limit: {limit_mib} MiB for the caching allocator "
+        f"({fraction:.1%} of {total // MIB} MiB)"
+    )
+
+
+@contextmanager
+def gpu_memory_report(label: str):
+    """Log this process's peak GPU memory for the enclosed generation.
+
+    Must be entered while holding MODEL_LOCK, since the peak counters are
+    process-wide and would otherwise mix concurrent generations. The report is
+    written on failure too, so an out-of-memory error logs how far it got.
+    """
+    if not torch.cuda.is_available():
+        yield
+        return
+
+    torch.cuda.reset_peak_memory_stats()
+    try:
+        yield
+    finally:
+        peak_allocated = torch.cuda.max_memory_allocated() // MIB
+        peak_reserved = torch.cuda.max_memory_reserved() // MIB
+        free, total = torch.cuda.mem_get_info()
+        _LOGGER.info(
+            f"{label} GPU peak: {peak_allocated} MiB allocated, "
+            f"{peak_reserved} MiB reserved; device {(total - free) // MIB}/{total // MIB} MiB in use"
+        )
