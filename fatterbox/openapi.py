@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from starlette.middleware.cors import CORSMiddleware
 
 from .model import MODEL_LOCK, gpu_memory_report, release_cuda_memory
+from .stats import SYNTHESIS_STATS
 from .utils import split_text
 from .voices import reload_voices
 
@@ -42,12 +43,28 @@ class VoiceInfo(BaseModel):
     exaggeration: Optional[float] = None
 
 
+class FailureInfo(BaseModel):
+    """The most recent failed synthesis."""
+    at: str = Field(..., description="When it failed (ISO 8601, UTC)")
+    protocol: str = Field(..., description="wyoming or http")
+    error_type: str
+    error: str
+
+
+class SynthesisInfo(BaseModel):
+    """Synthesis failures since the process started."""
+    started_at: str = Field(..., description="Process start (ISO 8601, UTC); counters reset with it")
+    failures: int
+    last_failure: Optional[FailureInfo] = None
+
+
 class ServerInfo(BaseModel):
     """Server information model."""
     name: str = "Fatterbox TTS API"
     version: str = "1.0.0"
     sample_rate: int
     voices: list[VoiceInfo]
+    synthesis: SynthesisInfo
 
 
 def create_api(model, voices, voices_dir: Path, precondition: bool = False) -> FastAPI:
@@ -81,7 +98,8 @@ def create_api(model, voices, voices_dir: Path, precondition: bool = False) -> F
         ]
         return ServerInfo(
             sample_rate=model.sr,
-            voices=voice_list
+            voices=voice_list,
+            synthesis=SynthesisInfo(**SYNTHESIS_STATS.snapshot()),
         )
     
     @app.get("/v1/voices")
@@ -190,6 +208,7 @@ def create_api(model, voices, voices_dir: Path, precondition: bool = False) -> F
             
             except Exception as e:
                 _LOGGER.error(f"Error during streaming synthesis: {e}", exc_info=True)
+                SYNTHESIS_STATS.record_failure("http", e)
                 raise
         
         return StreamingResponse(

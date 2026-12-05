@@ -13,6 +13,7 @@ from wyoming.tts import (Synthesize, SynthesizeChunk, SynthesizeStart,
                          SynthesizeStop, SynthesizeStopped)
 
 from .model import MODEL_LOCK, gpu_memory_report, release_cuda_memory
+from .stats import SYNTHESIS_STATS
 from .utils import Colors, split_text
 
 _LOGGER = logging.getLogger(__name__)
@@ -181,6 +182,7 @@ class ChatterboxEventHandler(AsyncEventHandler):
             return False
         except Exception as e:
             _LOGGER.error(f"[Client {self.client_id}] Unexpected error during synthesis: {e}", exc_info=True)
+            SYNTHESIS_STATS.record_failure("wyoming", e)
             try:
                 if not self.writer.is_closing():
                     await self.write_event(Error(text=f"Synthesis failed: {e}", code=type(e).__name__).event())
