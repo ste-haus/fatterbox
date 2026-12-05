@@ -163,6 +163,10 @@ def gpu_memory_report(label: str):
     Must be entered while holding MODEL_LOCK, since the peak counters are
     process-wide and would otherwise mix concurrent generations. The report is
     written on failure too, so an out-of-memory error logs how far it got.
+
+    The enclosed block is expected to release CUDA memory before it exits, so
+    the at-rest figures are what this process and the device hold between
+    generations, and the swing is how far the peak rose above them.
     """
     if not torch.cuda.is_available():
         yield
@@ -177,10 +181,12 @@ def gpu_memory_report(label: str):
         try:
             peak_allocated = torch.cuda.max_memory_allocated() // MIB
             peak_reserved = torch.cuda.max_memory_reserved() // MIB
+            rest_reserved = torch.cuda.memory_reserved() // MIB
             free, total = torch.cuda.mem_get_info()
             _LOGGER.info(
-                f"{label} GPU peak: {peak_allocated} MiB allocated, "
-                f"{peak_reserved} MiB reserved; device {(total - free) // MIB}/{total // MIB} MiB in use"
+                f"{label} GPU peak: {peak_allocated} MiB allocated, {peak_reserved} MiB reserved "
+                f"(+{peak_reserved - rest_reserved} MiB over rest); at rest: {rest_reserved} MiB reserved, "
+                f"device {(total - free) // MIB}/{total // MIB} MiB in use"
             )
         except Exception as e:
             _LOGGER.warning(f"{label} GPU memory report unavailable: {e}")
