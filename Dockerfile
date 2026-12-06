@@ -6,7 +6,25 @@ ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.6
 FROM ${UV_IMAGE} AS uv
 
 
-# ---- Build stage: resolve and install the venv -----------------------------
+# ---- Requirements stage: the locked dependencies, without the project ------
+# pyproject.toml and uv.lock change with every version bump; the exported list
+# does not, so the install below stays cached across releases that leave the
+# dependencies alone
+
+FROM ${BASE_IMAGE} AS requirements
+
+COPY --from=uv /uv /usr/local/bin/uv
+
+WORKDIR /chatter
+
+COPY pyproject.toml uv.lock ./
+
+RUN uv export --locked --no-hashes --no-header --no-emit-project \
+      --no-emit-package tts-webui-chatterbox-tts \
+      --output-file /requirements.txt
+
+
+# ---- Build stage: install the venv -----------------------------------------
 
 FROM ${BASE_IMAGE} AS build
 
@@ -24,16 +42,23 @@ ENV UV_PYTHON_INSTALL_DIR=/opt/python \
 
 WORKDIR /chatter
 
-# Shallow-clone chatterbox (deep clone is too slow under QEMU emulation)
-ARG CHATTERBOX_BRANCH=faster
-RUN git clone --depth 1 --branch ${CHATTERBOX_BRANCH} \
-    https://github.com/rsxdalv/chatterbox.git /tmp/chatterbox
+# The commit uv.lock resolves chatterbox's faster branch to; keep them in step
+ARG CHATTERBOX_COMMIT=1a2e63a15632a3c470c3337f44d85f923693a6b0
+ARG PYTHON_VERSION=3.11
 
-COPY pyproject.toml uv.lock ./
+# Shallow fetch of one commit (deep clone is too slow under QEMU emulation)
+RUN git init -q /tmp/chatterbox && \
+    git -C /tmp/chatterbox fetch -q --depth 1 \
+      https://github.com/rsxdalv/chatterbox.git ${CHATTERBOX_COMMIT} && \
+    git -C /tmp/chatterbox checkout -q FETCH_HEAD
 
-RUN uv sync --locked --no-editable --no-cache \
-      --no-install-package tts-webui-chatterbox-tts && \
-    uv pip install --no-cache --no-deps /tmp/chatterbox
+COPY --from=requirements /requirements.txt /tmp/requirements.txt
+
+# fatterbox itself is not installed: it runs from /chatter as `python -m
+# fatterbox`, so its code ships in its own small layer below
+RUN uv venv --python ${PYTHON_VERSION} /chatter/.venv && \
+    uv pip install --python /chatter/.venv --no-cache -r /tmp/requirements.txt && \
+    uv pip install --python /chatter/.venv --no-cache --no-deps /tmp/chatterbox
 
 
 # ---- Runtime stage ---------------------------------------------------------
