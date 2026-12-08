@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from starlette.middleware.cors import CORSMiddleware
 
 from .model import MODEL_LOCK, gpu_memory_report, release_cuda_memory
+from .normalize import normalize_text
 from .stats import SYNTHESIS_STATS
 from .utils import split_text
 from .voices import reload_voices
@@ -164,7 +165,7 @@ def create_api(model, voices, voices_dir: Path, precondition: bool = False) -> F
             """Generate audio chunks using sentence splitting (streaming)."""
             try:
                 # Split text into chunks for streaming (same as Wyoming handler)
-                chunks = split_text(text)
+                chunks = split_text(normalize_text(text))
                 
                 # Send WAV header first
                 header = _create_wav_header(model.sr)

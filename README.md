@@ -16,6 +16,7 @@ Built on [rsxdalv's optimized Chatterbox implementation](https://github.com/rsxd
 - [Quick Start](#quick-start)
 - [Voices](#voices)
 - [Configuration](#configuration)
+- [Text Normalization](#text-normalization)
 - [API Reference](#api-reference)
 - [Home Assistant](#home-assistant)
 - [Performance](#performance)
@@ -212,6 +213,24 @@ docker run --gpus all \
   -e FATTERBOX_CFG_WEIGHT=0.4 \
   -e FATTERBOX_PRECONDITION_ON_START=true \
   docker.io/justinlime/fatterbox:v0.1.0
+```
+
+---
+
+## Text Normalization
+
+Chatterbox reads some text wrongly: "10:24" comes out as "ten thousand twenty four". Both the Wyoming server and the HTTP API rewrite each request's text before it reaches the model (`fatterbox/normalize.py`):
+
+- **Clock times are spoken as 24-hour time.** A twelve-hour time is converted first, so "10:24 PM" and "22:24" both become "22 24 hours". A leading zero is read "oh" ("09:05" → "oh 9 oh 5 hours"), midnight's hour "zero", and a time on the hour "hundred" ("19 hundred hours").
+- **Seconds are dropped**, and so is a zone abbreviation right after a time ("10:21:55 AM PST" → "10 21 hours").
+
+Digits stay digits: Chatterbox reads small numbers separated by spaces correctly. Everything else passes through unchanged, including hour-only times ("7 PM"), which read correctly already.
+
+Add a rule only for something the model is heard getting wrong, with tests:
+
+```bash
+uv sync
+uv run --with pytest python -m pytest tests
 ```
 
 ---
