@@ -13,6 +13,7 @@ from wyoming.tts import (Synthesize, SynthesizeChunk, SynthesizeStart,
                          SynthesizeStop, SynthesizeStopped)
 
 from .model import MODEL_LOCK, gpu_memory_report, release_cuda_memory
+from .normalize import normalize_text
 from .stats import SYNTHESIS_STATS
 from .utils import Colors, split_text
 
@@ -104,7 +105,7 @@ class ChatterboxEventHandler(AsyncEventHandler):
             _LOGGER.warning(f"Voice '{voice_name}' not found, using default")
 
         # Split on sentence boundaries for streaming
-        chunks = split_text(text)
+        chunks = split_text(normalize_text(text))
 
         # Track timing
         synthesis_start = time.time()
