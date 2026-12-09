@@ -116,6 +116,12 @@ async def main():
                        action="store_true",
                        default=get_env_bool("FATTERBOX_T3_COMPILE", False),
                        help="Compile T3's token step with inductor and capture every bucket at startup; cudagraphs-manual only (default: false, env: FATTERBOX_T3_COMPILE)")
+    parser.add_argument("--t3-prefill-graph-step", type=int,
+                       default=get_env_int("FATTERBOX_T3_PREFILL_GRAPH_STEP", 0),
+                       help="Replay T3's prefill from CUDA graphs, padding prompts up to multiples of this many tokens; 0 disables (default: 0, env: FATTERBOX_T3_PREFILL_GRAPH_STEP)")
+    parser.add_argument("--t3-prefill-graph-max-length", type=int,
+                       default=get_env_int("FATTERBOX_T3_PREFILL_GRAPH_MAX_LENGTH", 320),
+                       help="Longest T3 prompt given a prefill graph; longer prompts run unpadded without one (default: 320, env: FATTERBOX_T3_PREFILL_GRAPH_MAX_LENGTH)")
     
     # TTS Generation Parameters
     parser.add_argument("--exaggeration", type=float, 
@@ -191,6 +197,8 @@ async def main():
         args.s3gen_graph_step_frames,
         args.s3gen_graph_max_frames,
         t3_compile_step,
+        args.t3_prefill_graph_step,
+        args.t3_prefill_graph_max_length,
     )
     
     # Store backend preference and generation params on model
