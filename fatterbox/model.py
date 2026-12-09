@@ -11,7 +11,7 @@ import torch
 from chatterbox.tts import ChatterboxTTS, REPO_ID
 from huggingface_hub import hf_hub_download
 
-from . import s3gen_graphs
+from . import s3gen_graphs, t3_compile
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -32,11 +32,15 @@ def load_model(
     dtype: str = "float32",
     s3gen_graph_step_frames: int = 0,
     s3gen_graph_max_frames: int = 0,
+    t3_compile_step: bool = False,
 ):
     """Load Chatterbox TTS model (cached).
 
     A positive s3gen_graph_step_frames replays S3Gen's decoder from CUDA graphs
     captured here, one per step up to s3gen_graph_max_frames.
+
+    t3_compile_step compiles T3's token step with inductor and captures it for
+    every sequence-length bucket here, so no request waits on a compile.
     """
     _LOGGER.info(f"Loading Chatterbox TTS model on {device} with dtype {dtype}...")
 
@@ -52,9 +56,16 @@ def load_model(
     if device == "cuda" and s3gen_graph_step_frames > 0:
         s3gen_graphs.enable(model, s3gen_graph_step_frames, s3gen_graph_max_frames, device)
 
+    compile_t3 = device == "cuda" and t3_compile_step
+    if compile_t3:
+        t3_compile.enable()
+
     # Warmup for cudagraphs (recommended by Chatterbox docs)
     if device == "cuda":
         _warmup_model(model)
+
+    if compile_t3:
+        t3_compile.capture_all_buckets(model)
     
     _LOGGER.info("Model loaded successfully")
     return model

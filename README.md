@@ -177,6 +177,7 @@ Everything is an environment variable prefixed with `FATTERBOX_`. Each also has 
 | `FATTERBOX_VRAM_LIMIT_MIB` | `0` | Cap PyTorch's GPU allocator at this many MiB; `0` means no cap |
 | `FATTERBOX_S3GEN_GRAPH_STEP_FRAMES` | `0` | Replay S3Gen's decoder from CUDA graphs, padding inputs up to multiples of this many mel frames; `0` disables. See [S3Gen decoder graphs](#s3gen-decoder-graphs) |
 | `FATTERBOX_S3GEN_GRAPH_MAX_FRAMES` | `1600` | Longest decoder input given a graph; longer inputs run unpadded without one |
+| `FATTERBOX_T3_COMPILE` | `false` | Compile T3's token step with inductor and capture every sequence-length bucket at startup; `cudagraphs-manual` only. See [Compiled T3 step](#compiled-t3-step) |
 
 ### S3Gen decoder graphs
 
@@ -190,11 +191,21 @@ Padding changes the output slightly. The padded frames are masked, but they reac
 
 S3Gen's mask helper checks for fully masked rows with `.item()`, which a graph capture cannot contain, so enabling the graphs also replaces it with an equivalent that stays on the GPU.
 
+### Compiled T3 step
+
+T3 generates speech tokens one at a time, and the `cudagraphs-manual` backend already replays each step from a CUDA graph, so the step is bound by the GPU, not the CPU. On a 3090 a step ran about 1,500 kernels in 4.8 ms of GPU time. About 1,150 of those are small elementwise and reduction ops (norms, rotary embeddings, activations, residual adds, sampling) that each finish in a couple of microseconds, so per-kernel overhead is most of their cost. With `FATTERBOX_T3_COMPILE` set, the step is compiled with inductor, which fuses them into a few Triton kernels per layer, and the manual backend's graphs record those instead. On the 3090 a token went from 5.4 ms to 3.8–4.0 ms, about 150 ms off a 100-token reply and 350 ms off a 240-token one.
+
+The manual backend keeps one graph per 250-position bucket, six in all, and inductor compiles each bucket it has not seen. That takes up to a minute, so every bucket is compiled and captured at startup instead of on the first request to reach it, and they share one memory pool since only one replays at a time. On the 3090 that added about 95 s to startup with an empty compile cache and about 45 s with a warm one. Inductor caches compiled kernels under `TORCHINDUCTOR_CACHE_DIR`, `/tmp/torchinductor_<user>` by default, so point it at a volume that outlives the container to keep restarts on the warm path.
+
+Compiling also uses host memory while it runs. On the 3090 the process's anonymous memory peaked at about 3.0 GiB during a cold start; the container's total also counts page cache from the weights and the compile cache, which can be reclaimed.
+
+The audio is not bit-identical to the uncompiled step. Fused bf16 arithmetic rounds differently, and inductor samples with its own random generator, so the same text comes out the way two runs of it already differ. Listen before enabling it.
+
 ### Sharing a GPU
 
 Every generation logs its peak GPU memory at INFO: what PyTorch allocated and reserved during that chunk, how far the reserved peak rose above what the process holds at rest, and, once its cached blocks were released, what this process still reserves and how much of the whole device is in use. The device figure is taken at rest, not at the peak: the device's own peak is roughly that figure plus the swing. The peaks are absolute levels, so they include the weights and every CUDA graph captured so far. Size `FATTERBOX_VRAM_LIMIT_MIB` from those lines rather than guessing, and leave headroom above the largest reserved peak.
 
-Read the peaks only after a maximum-length request has run. The generation backend captures one CUDA graph per sequence-length bucket, the first time a request reaches that bucket, and each capture keeps a private memory pool for the life of the process. Short prompts never reach the larger buckets, so peaks taken from them undersize the cap. A request that needs a bucket the cap has no room for fails each time it is tried, with the error described below. A cap below what loading and warmup need fails at startup, so the container exits and restarts instead of serving.
+Read the peaks only after a maximum-length request has run. The generation backend captures one CUDA graph per sequence-length bucket, the first time a request reaches that bucket, and each capture keeps a private memory pool for the life of the process. `FATTERBOX_T3_COMPILE` captures every bucket at startup into one shared pool instead, so with it set the peaks are complete once the server is up. Short prompts never reach the larger buckets, so peaks taken from them undersize the cap. A request that needs a bucket the cap has no room for fails each time it is tried, with the error described below. A cap below what loading and warmup need fails at startup, so the container exits and restarts instead of serving.
 
 The cap applies to PyTorch's caching allocator, which owns the model's tensors, the CUDA graph pools, and the cuBLAS and cuDNN workspaces. The CUDA context, library handles and loaded kernel images are outside it. Kernels load lazily, so that outside share grows when a new graph is captured, and `nvidia-smi` shows the process a few hundred MiB above the cap by an amount that is not fixed. An allocation past the cap fails in fatterbox instead of taking memory another process on the same GPU is using.
 

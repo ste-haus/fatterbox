@@ -20,6 +20,8 @@ from .utils import get_env_str, get_env_float, get_env_int, get_env_bool
 
 _LOGGER = logging.getLogger(__name__)
 
+MANUAL_GRAPHS_BACKEND = "cudagraphs-manual"
+
 async def run_wyoming_server(args, model, voices, wyoming_info_factory):
     """Run Wyoming protocol server."""
     _LOGGER.info(f"Starting Wyoming server on tcp://{args.wyoming_host}:{args.wyoming_port}")
@@ -97,7 +99,7 @@ async def main():
                        choices=["float32", "fp32", "float16", "fp16", "bfloat16", "bf16"],
                        help="Model precision (bf16 recommended for RTX 30xx/40xx) (default: float32, env: FATTERBOX_DTYPE)")
     parser.add_argument("--backend", 
-                       default=get_env_str("FATTERBOX_BACKEND", "cudagraphs-manual"),
+                       default=get_env_str("FATTERBOX_BACKEND", MANUAL_GRAPHS_BACKEND),
                        choices=["cudagraphs-manual", "cudagraphs", "eager", "inductor"],
                        help="Generation backend (cudagraphs-manual is fastest) (default: cudagraphs-manual, env: FATTERBOX_BACKEND)")
     parser.add_argument("--vram-limit-mib", type=int,
@@ -109,6 +111,11 @@ async def main():
     parser.add_argument("--s3gen-graph-max-frames", type=int,
                        default=get_env_int("FATTERBOX_S3GEN_GRAPH_MAX_FRAMES", 1600),
                        help="Longest S3Gen decoder input given a graph; longer inputs run unpadded without one (default: 1600, env: FATTERBOX_S3GEN_GRAPH_MAX_FRAMES)")
+    parser.add_argument("--t3-compile",
+                       dest="t3_compile",
+                       action="store_true",
+                       default=get_env_bool("FATTERBOX_T3_COMPILE", False),
+                       help="Compile T3's token step with inductor and capture every bucket at startup; cudagraphs-manual only (default: false, env: FATTERBOX_T3_COMPILE)")
     
     # TTS Generation Parameters
     parser.add_argument("--exaggeration", type=float, 
@@ -172,6 +179,10 @@ async def main():
     if args.vram_limit_mib > 0 and args.device == "cuda":
         apply_vram_limit(args.vram_limit_mib)
 
+    t3_compile_step = args.t3_compile and args.backend == MANUAL_GRAPHS_BACKEND
+    if args.t3_compile and not t3_compile_step:
+        _LOGGER.warning(f"--t3-compile only applies to the {MANUAL_GRAPHS_BACKEND} backend; ignoring it")
+
     # Load model
     model = load_model(
         args.model_dir,
@@ -179,6 +190,7 @@ async def main():
         args.dtype,
         args.s3gen_graph_step_frames,
         args.s3gen_graph_max_frames,
+        t3_compile_step,
     )
     
     # Store backend preference and generation params on model
