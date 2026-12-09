@@ -178,6 +178,8 @@ Everything is an environment variable prefixed with `FATTERBOX_`. Each also has 
 | `FATTERBOX_S3GEN_GRAPH_STEP_FRAMES` | `0` | Replay S3Gen's decoder from CUDA graphs, padding inputs up to multiples of this many mel frames; `0` disables. See [S3Gen decoder graphs](#s3gen-decoder-graphs) |
 | `FATTERBOX_S3GEN_GRAPH_MAX_FRAMES` | `1600` | Longest decoder input given a graph; longer inputs run unpadded without one |
 | `FATTERBOX_T3_COMPILE` | `false` | Compile T3's token step with inductor and capture every sequence-length bucket at startup; `cudagraphs-manual` only. See [Compiled T3 step](#compiled-t3-step) |
+| `FATTERBOX_T3_PREFILL_GRAPH_STEP` | `0` | Replay T3's prefill from CUDA graphs, padding prompts up to multiples of this many tokens; `0` disables. See [T3 prefill graphs](#t3-prefill-graphs) |
+| `FATTERBOX_T3_PREFILL_GRAPH_MAX_LENGTH` | `320` | Longest T3 prompt given a prefill graph; longer prompts run unpadded without one |
 
 ### S3Gen decoder graphs
 
@@ -200,6 +202,16 @@ The manual backend keeps one graph per 250-position bucket, six in all, and indu
 Compiling also uses host memory while it runs. On the 3090 the process's anonymous memory peaked at about 3.0 GiB during a cold start; the container's total also counts page cache from the weights and the compile cache, which can be reclaimed.
 
 The audio is not bit-identical to the uncompiled step. Fused bf16 arithmetic rounds differently, and inductor samples with its own random generator, so the same text comes out the way two runs of it already differ. Listen before enabling it.
+
+### T3 prefill graphs
+
+Before T3 generates its first speech token, it runs the whole prompt through the transformer once to fill the KV cache: the voice conditioning (34 positions for every voice), the sentence's text tokens and the start-of-speech token, twice over for classifier-free guidance. That pass launches several hundred kernels and is bound by the CPU issuing them: on a 3090 behind a 2.2 GHz Broadwell it took about 53 ms for any prompt from 70 to 250 positions. With `FATTERBOX_T3_PREFILL_GRAPH_STEP` set, prompts are padded with zero embeddings up to the next multiple of the step and replayed from a CUDA graph captured at startup, which took the pass to 11–20 ms. A prompt longer than `FATTERBOX_T3_PREFILL_GRAPH_MAX_LENGTH` runs eagerly, unpadded. Text is synthesized a sentence at a time, and a 350-character sentence came to 249 positions, so the default of 320 covers all but unusually long sentences, which run eagerly as before.
+
+The graphs serve every voice, since a voice only changes the values in the prompt, never its length. They share one memory pool, sized by the longest.
+
+T3 is causal, so the padding after the prompt cannot change any real position, but it would still leave two things behind, and the graph undoes both. The first token's logits are read at the last real position, and the KV cache entries the padding wrote are zeroed, so the cache ends up exactly as an unpadded pass leaves it. That matters because the token loop finds where to write next by counting filled cache slots.
+
+Results match the eager pass to bf16 rounding. Matrix multiplies over a padded length can pick different kernels than over the exact length, so some prompt lengths come out bit-identical and others differ in the last bits.
 
 ### Sharing a GPU
 
