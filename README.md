@@ -358,6 +358,8 @@ Add the Wyoming integration and point it at Fatterbox:
 
 Voices appear by name, and streaming is advertised so playback starts early.
 
+When Home Assistant streams a reply as the conversation agent writes it, Fatterbox starts speaking each sentence as soon as it is complete rather than waiting for the whole reply. A sentence is released once any text follows it, and the text is normalized and split exactly as a complete reply would be, so a clock time that arrives in two pieces is still read as one. Sentences are generated one at a time in order, so later ones play after earlier ones even while the agent is still writing.
+
 ---
 
 ## Performance

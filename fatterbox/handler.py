@@ -14,6 +14,7 @@ from wyoming.tts import (Synthesize, SynthesizeChunk, SynthesizeStart,
 
 from .model import MODEL_LOCK, gpu_memory_report, release_cuda_memory
 from .normalize import normalize_text
+from .sentence_stream import SentenceBuffer
 from .stats import SYNTHESIS_STATS
 from .utils import Colors, split_text
 
@@ -31,10 +32,15 @@ class ChatterboxEventHandler(AsyncEventHandler):
         self.sample_rate = model.sr  # Use model's native sample rate
         self.client_id = id(self)
         
-        # Streaming state
-        self.is_streaming = False  # Boolean flag to track streaming mode
-        self._streaming_text = None
-        self._streaming_voice = None
+        # Streaming input: text arrives in pieces and each complete sentence
+        # is queued for a speaker task that runs while more text arrives
+        self._stream_buffer = None
+        self._stream_queue = None
+        self._stream_task = None
+
+    @property
+    def is_streaming(self) -> bool:
+        return self._stream_task is not None
     
     async def handle_event(self, event) -> bool:
         """Handle Wyoming protocol events."""
@@ -47,29 +53,35 @@ class ChatterboxEventHandler(AsyncEventHandler):
         # Handle streaming TTS (new protocol)
         if SynthesizeStart.is_type(event.type):
             synth_start = SynthesizeStart.from_event(event)
-            self.is_streaming = True  # Set streaming flag
-            self._streaming_text = ""  # Initialize empty, text comes in chunks
-            self._streaming_voice = synth_start.voice
+            self._cancel_stream()
             _LOGGER.info(f"{Colors.CYAN}[Client {self.client_id}] Mode: STREAMING{Colors.RESET}")
+            self._stream_buffer = SentenceBuffer()
+            self._stream_queue = asyncio.Queue()
+            self._stream_task = asyncio.create_task(self._speak(self._stream_queue, synth_start.voice))
             return True
 
         if SynthesizeChunk.is_type(event.type):
             if self.is_streaming:
                 synth_chunk = SynthesizeChunk.from_event(event)
-                self._streaming_text += synth_chunk.text
                 _LOGGER.debug(f"[Client {self.client_id}] SynthesizeChunk received: '{synth_chunk.text}'")
+                for chunk in self._stream_buffer.add(synth_chunk.text):
+                    self._stream_queue.put_nowait(chunk)
             return True
 
         if SynthesizeStop.is_type(event.type):
             if self.is_streaming:
-                _LOGGER.info(f"[Client {self.client_id}] SynthesizeStop received, synthesizing accumulated text: '{self._streaming_text[:50]}...'")
-                if await self._synthesize_text(self._streaming_text, self._streaming_voice):
-                    await self.write_event(SynthesizeStopped().event())
+                _LOGGER.info(f"[Client {self.client_id}] SynthesizeStop received")
+                for chunk in self._stream_buffer.finish():
+                    self._stream_queue.put_nowait(chunk)
+                self._stream_queue.put_nowait(None)
 
-                # Reset streaming state
-                self.is_streaming = False
-                self._streaming_text = None
-                self._streaming_voice = None
+                task = self._stream_task
+                self._stream_buffer = None
+                self._stream_queue = None
+                self._stream_task = None
+
+                if await task:
+                    await self.write_event(SynthesizeStopped().event())
             return True
 
         # Handle non-streaming TTS (old protocol - for backwards compatibility)
@@ -86,40 +98,61 @@ class ChatterboxEventHandler(AsyncEventHandler):
 
         return True
 
-    async def _synthesize_text(self, text: str, voice_spec) -> bool:
-        """Generate and stream speech; return whether the client got all of it.
+    async def disconnect(self) -> None:
+        self._cancel_stream()
 
-        AudioStart goes out with the first chunk rather than up front, so a
-        failure before any audio exists reaches the client as a Wyoming Error
-        alone. A client that sees Error knows to use another engine; one that
-        sees AudioStart then AudioStop receives an empty clip as a success.
+    def _cancel_stream(self) -> None:
+        if self._stream_task is not None and not self._stream_task.done():
+            self._stream_task.cancel()
+
+        self._stream_buffer = None
+        self._stream_queue = None
+        self._stream_task = None
+
+    async def _synthesize_text(self, text: str, voice_spec) -> bool:
+        """Generate and stream speech for complete text; return whether the client got all of it."""
+        _LOGGER.info(f"[Client {self.client_id}] Synthesizing: '{text[:50]}...'")
+
+        queue = asyncio.Queue()
+        for chunk in split_text(normalize_text(text)):
+            if chunk.strip():
+                queue.put_nowait(chunk)
+        queue.put_nowait(None)
+
+        return await self._speak(queue, voice_spec)
+
+    async def _speak(self, queue: asyncio.Queue, voice_spec) -> bool:
+        """Generate and stream each chunk taken from queue until None; return whether the client got all of it.
+
+        Chunks are spoken in order, one at a time, and may still be arriving
+        while earlier ones play. AudioStart goes out with the first chunk
+        rather than up front, so a failure before any audio exists reaches the
+        client as a Wyoming Error alone. A client that sees Error knows to use
+        another engine; one that sees AudioStart then AudioStop receives an
+        empty clip as a success.
         """
         voice_name = voice_spec.name if voice_spec else None
-
-        _LOGGER.info(f"[Client {self.client_id}] Synthesizing: '{text[:50]}...' with voice: {voice_name}")
-
         voice = self.voices.get(voice_name) if voice_name else None
         voice_path = voice.path if voice else None
 
         if voice_name and not voice:
             _LOGGER.warning(f"Voice '{voice_name}' not found, using default")
 
-        # Split on sentence boundaries for streaming
-        chunks = split_text(normalize_text(text))
+        _LOGGER.info(f"[Client {self.client_id}] Speaking with voice: {voice_name}")
 
         # Track timing
         synthesis_start = time.time()
         audio_started = False
+        chunk_number = 0
 
         try:
-            # Generate and stream each chunk
-            for i, chunk in enumerate(chunks):
-                if not chunk.strip():
-                    continue
+            # Generate and stream each chunk as it becomes available
+            while (chunk := await queue.get()) is not None:
+                chunk_number += 1
 
                 # Check if connection is still alive before expensive generation
                 if self.writer.is_closing():
-                    _LOGGER.info(f"[Client {self.client_id}] Connection closed, aborting synthesis at chunk {i+1}/{len(chunks)}")
+                    _LOGGER.info(f"[Client {self.client_id}] Connection closed, aborting synthesis at chunk {chunk_number}")
                     return False
 
                 # Time this chunk's synthesis
@@ -131,14 +164,14 @@ class ChatterboxEventHandler(AsyncEventHandler):
                     self._generate_audio,
                     chunk,
                     voice_path,
-                    f"[Client {self.client_id}] Chunk {i+1}/{len(chunks)}",
+                    f"[Client {self.client_id}] Chunk {chunk_number}",
                 )
 
                 chunk_synth_time = time.time() - chunk_start
 
                 # Check again after generation in case client disconnected during generation
                 if self.writer.is_closing():
-                    _LOGGER.info(f"[Client {self.client_id}] Connection closed during generation of chunk {i+1}/{len(chunks)}")
+                    _LOGGER.info(f"[Client {self.client_id}] Connection closed during generation of chunk {chunk_number}")
                     return False
 
                 if not audio_started:
@@ -161,7 +194,7 @@ class ChatterboxEventHandler(AsyncEventHandler):
                 )
 
                 # Log chunk timing
-                _LOGGER.info(f"{Colors.YELLOW}[Client {self.client_id}] Chunk {i+1}/{len(chunks)}: {chunk_synth_time:.2f}s{Colors.RESET}")
+                _LOGGER.info(f"{Colors.YELLOW}[Client {self.client_id}] Chunk {chunk_number}: {chunk_synth_time:.2f}s{Colors.RESET}")
 
             # Text with nothing to speak still gets a well-formed, empty stream
             if not audio_started:
