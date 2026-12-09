@@ -103,6 +103,12 @@ async def main():
     parser.add_argument("--vram-limit-mib", type=int,
                        default=get_env_int("FATTERBOX_VRAM_LIMIT_MIB", 0),
                        help="Cap PyTorch's GPU allocator at this many MiB; 0 means no cap (default: 0, env: FATTERBOX_VRAM_LIMIT_MIB)")
+    parser.add_argument("--s3gen-graph-step-frames", type=int,
+                       default=get_env_int("FATTERBOX_S3GEN_GRAPH_STEP_FRAMES", 0),
+                       help="Replay S3Gen's decoder from CUDA graphs, padding inputs up to multiples of this many mel frames; 0 disables (default: 0, env: FATTERBOX_S3GEN_GRAPH_STEP_FRAMES)")
+    parser.add_argument("--s3gen-graph-max-frames", type=int,
+                       default=get_env_int("FATTERBOX_S3GEN_GRAPH_MAX_FRAMES", 1600),
+                       help="Longest S3Gen decoder input given a graph; longer inputs run unpadded without one (default: 1600, env: FATTERBOX_S3GEN_GRAPH_MAX_FRAMES)")
     
     # TTS Generation Parameters
     parser.add_argument("--exaggeration", type=float, 
@@ -167,7 +173,13 @@ async def main():
         apply_vram_limit(args.vram_limit_mib)
 
     # Load model
-    model = load_model(args.model_dir, args.device, args.dtype)
+    model = load_model(
+        args.model_dir,
+        args.device,
+        args.dtype,
+        args.s3gen_graph_step_frames,
+        args.s3gen_graph_max_frames,
+    )
     
     # Store backend preference and generation params on model
     model._wyoming_backend = args.backend

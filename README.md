@@ -175,6 +175,20 @@ Everything is an environment variable prefixed with `FATTERBOX_`. Each also has 
 | `FATTERBOX_DTYPE` | `float32` | `float32`, `fp16`, `bf16` — **`bf16` recommended** |
 | `FATTERBOX_BACKEND` | `cudagraphs-manual` | Generation backend; the default is fastest |
 | `FATTERBOX_VRAM_LIMIT_MIB` | `0` | Cap PyTorch's GPU allocator at this many MiB; `0` means no cap |
+| `FATTERBOX_S3GEN_GRAPH_STEP_FRAMES` | `0` | Replay S3Gen's decoder from CUDA graphs, padding inputs up to multiples of this many mel frames; `0` disables. See [S3Gen decoder graphs](#s3gen-decoder-graphs) |
+| `FATTERBOX_S3GEN_GRAPH_MAX_FRAMES` | `1600` | Longest decoder input given a graph; longer inputs run unpadded without one |
+
+### S3Gen decoder graphs
+
+S3Gen turns T3's speech tokens into a mel spectrogram with 10 flow-matching passes, and each pass launches roughly 1,800 kernels. On a slow CPU issuing those launches takes longer than the GPU needs to run them: on a 3090 behind a 2.2 GHz Broadwell, the decoder took about 950 ms whatever the sentence's length, of which the GPU was busy for 300 to 480 ms. A CUDA graph records the launches once and replays them as one operation, which leaves only the GPU time.
+
+A graph is fixed to the tensor sizes it was captured at. With `FATTERBOX_S3GEN_GRAPH_STEP_FRAMES` set, the decoder's input is padded along its time axis up to the next multiple of the step, and a graph is captured at startup for every step up to `FATTERBOX_S3GEN_GRAPH_MAX_FRAMES`. The input is the voice's reference (up to 10 s, 500 frames) plus 2 frames per speech token, so 1600 frames covers about 22 s of speech in a single chunk. A longer input runs eagerly, unpadded.
+
+The step trades waste against setup. Every padded frame costs the decoder about 0.8 ms, so a reply wastes half a step on average, about 25 ms at a step of 64. A smaller step means more graphs: on the 3090, 25 graphs at a step of 64 took about 30 s to capture at startup and added about 450 MiB of reserved VRAM. The graphs share one memory pool, sized by the largest, so VRAM grows little with their number.
+
+Padding changes the output slightly. The padded frames are masked, but they reach the real frames through the decoder's convolutions, so audio differs from the eager path for some lengths and is bit-identical for others. Listen before enabling it.
+
+S3Gen's mask helper checks for fully masked rows with `.item()`, which a graph capture cannot contain, so enabling the graphs also replaces it with an equivalent that stays on the GPU.
 
 ### Sharing a GPU
 
