@@ -11,6 +11,8 @@ import torch
 from chatterbox.tts import ChatterboxTTS, REPO_ID
 from huggingface_hub import hf_hub_download
 
+from . import s3gen_graphs
+
 _LOGGER = logging.getLogger(__name__)
 
 # The files ChatterboxTTS.from_pretrained fetches; from_local expects all of them
@@ -24,8 +26,18 @@ MODEL_FILES = (
 
 
 @lru_cache(maxsize=1)
-def load_model(model_dir: Path, device: str = "cuda", dtype: str = "float32"):
-    """Load Chatterbox TTS model (cached)."""
+def load_model(
+    model_dir: Path,
+    device: str = "cuda",
+    dtype: str = "float32",
+    s3gen_graph_step_frames: int = 0,
+    s3gen_graph_max_frames: int = 0,
+):
+    """Load Chatterbox TTS model (cached).
+
+    A positive s3gen_graph_step_frames replays S3Gen's decoder from CUDA graphs
+    captured here, one per step up to s3gen_graph_max_frames.
+    """
     _LOGGER.info(f"Loading Chatterbox TTS model on {device} with dtype {dtype}...")
 
     _disable_watermarker()
@@ -37,6 +49,9 @@ def load_model(model_dir: Path, device: str = "cuda", dtype: str = "float32"):
     if dtype.lower() not in ["float32", "fp32"]:
         _convert_model_dtype(model, dtype)
     
+    if device == "cuda" and s3gen_graph_step_frames > 0:
+        s3gen_graphs.enable(model, s3gen_graph_step_frames, s3gen_graph_max_frames, device)
+
     # Warmup for cudagraphs (recommended by Chatterbox docs)
     if device == "cuda":
         _warmup_model(model)
